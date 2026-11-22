@@ -107,6 +107,7 @@ void AfeAudioProcessor::Feed(std::vector<int16_t>&& data) {
 }
 
 void AfeAudioProcessor::Start() {
+    ++capture_generation_;
     xEventGroupSetBits(event_group_, PROCESSOR_RUNNING);
 }
 
@@ -138,11 +139,23 @@ void AfeAudioProcessor::AudioProcessorTask() {
     ESP_LOGI(TAG, "Audio communication task started, feed size: %d fetch size: %d",
         feed_size, fetch_size);
 
+    uint32_t output_generation = 0;
     while (true) {
         xEventGroupWaitBits(event_group_, PROCESSOR_RUNNING, pdFALSE, pdTRUE, portMAX_DELAY);
 
+        const auto generation = capture_generation_.load();
+        if (generation != output_generation) {
+            output_buffer_.clear();
+            output_generation = generation;
+            if (is_speaking_) {
+                is_speaking_ = false;
+                if (vad_state_change_callback_) {
+                    vad_state_change_callback_(false);
+                }
+            }
+        }
         auto res = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);
-        if ((xEventGroupGetBits(event_group_) & PROCESSOR_RUNNING) == 0) {
+        if (!IsRunning() || generation != capture_generation_.load()) {
             continue;
         }
         if (res == nullptr || res->ret_value == ESP_FAIL) {

@@ -233,15 +233,26 @@ void BoxAudioCodec::EnableOutput(bool enable) {
 }
 
 int BoxAudioCodec::Read(int16_t* dest, int samples) {
-    if (input_enabled_) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));
+    if (!input_enabled_) {
+        return 0;
     }
-    return samples;
+    auto ret = esp_codec_dev_read(input_dev_, dest, samples * sizeof(int16_t));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(ret);
+    return ret == ESP_OK ? samples : 0;
 }
 
 int BoxAudioCodec::Write(const int16_t* data, int samples) {
-    if (output_enabled_) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
+    if (!output_enabled_) {
+        return 0;
     }
-    return samples;
+    auto ret = esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(ret);
+    return ret == ESP_OK ? samples : 0;
+}
+
+bool BoxAudioCodec::DrainOutput() {
+    // Fill one TX ring with silence, displacing audio still buffered in DMA.
+    constexpr int samples = AUDIO_CODEC_DMA_DESC_NUM * AUDIO_CODEC_DMA_FRAME_NUM;
+    std::vector<int16_t> silence(samples, 0);
+    return Write(silence.data(), samples) == samples;
 }

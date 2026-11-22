@@ -14,8 +14,9 @@ AudioCodec::AudioCodec() {
 AudioCodec::~AudioCodec() {
 }
 
-void AudioCodec::OutputData(std::vector<int16_t>& data) {
-    Write(data.data(), data.size());
+bool AudioCodec::OutputData(std::vector<int16_t>& data) {
+    const int samples = static_cast<int>(data.size());
+    return samples > 0 && Write(data.data(), samples) == samples;
 }
 
 bool AudioCodec::InputData(std::vector<int16_t>& data) {

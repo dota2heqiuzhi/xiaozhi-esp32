@@ -11,6 +11,7 @@
 #include <deque>
 #include <memory>
 #include <functional>
+#include <atomic>
 
 #include "protocol.h"
 #include "ota.h"
@@ -176,6 +177,8 @@ private:
     bool aborted_ = false;
     bool assets_version_checked_ = false;
     bool single_turn_mode_ = false;  // Button-initiated one-shot turn: return to Idle after TTS stop
+    bool waiting_for_stopped_turn_reply_ = false;
+    std::atomic<uint32_t> button_turn_generation_{0};
     bool first_single_turn_welcome_ = true;  // Play welcome sound before the first button-initiated listening turn
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     int clock_ticks_ = 0;
@@ -189,6 +192,7 @@ private:
     void HandleStartSingleTurnEvent();
     void HandleAbortToIdleEvent();
     void HandleStopListeningEvent();
+    void SendPendingAudio();
     void HandleNetworkConnectedEvent();
     void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();

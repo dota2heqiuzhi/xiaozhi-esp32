@@ -12,11 +12,17 @@
 
 #define TAG "WS"
 
+namespace {
+constexpr EventBits_t kServerHello = 1 << 0;
+constexpr EventBits_t kDisconnected = 1 << 1;
+}
+
 WebsocketProtocol::WebsocketProtocol() {
     event_group_handle_ = xEventGroupCreate();
 }
 
 WebsocketProtocol::~WebsocketProtocol() {
+    ResetAudioChannel();
     vEventGroupDelete(event_group_handle_);
 }
 
@@ -26,7 +32,7 @@ bool WebsocketProtocol::Start() {
 }
 
 bool WebsocketProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
-    if (websocket_ == nullptr || !websocket_->IsConnected()) {
+    if (!channel_open_ || websocket_ == nullptr || !websocket_->IsConnected()) {
         return false;
     }
 
@@ -72,15 +78,32 @@ bool WebsocketProtocol::SendText(const std::string& text) {
 }
 
 bool WebsocketProtocol::IsAudioChannelOpened() const {
-    return websocket_ != nullptr && websocket_->IsConnected() && !error_occurred_ && !IsTimeout();
+    return channel_open_ && !error_occurred_ && !IsTimeout();
 }
 
 void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
     (void)send_goodbye;  // Websocket doesn't need to send goodbye message
+    bool was_open = channel_open_.exchange(false);
+    ResetAudioChannel();
+    if (was_open && on_audio_channel_closed_ != nullptr) {
+        on_audio_channel_closed_();
+    }
+}
+
+void WebsocketProtocol::ResetAudioChannel() {
+    // Destroying a connected transport calls its disconnect callback.
+    {
+        std::lock_guard<std::mutex> lock(handshake_mutex_);
+        ++channel_generation_;
+        channel_open_ = false;
+        xEventGroupClearBits(event_group_handle_, kServerHello | kDisconnected);
+    }
     websocket_.reset();
 }
 
 bool WebsocketProtocol::OpenAudioChannel() {
+    ResetAudioChannel();
+    const auto generation = channel_generation_.load();
     Settings settings("websocket", false);
     std::string url = settings.GetString("url");
     std::string token = settings.GetString("token");
@@ -90,6 +113,9 @@ bool WebsocketProtocol::OpenAudioChannel() {
     }
 
     error_occurred_ = false;
+    session_id_.clear();
+    server_sample_rate_ = 24000;
+    server_frame_duration_ = 60;
 
     auto network = Board::GetInstance().GetNetwork();
     websocket_ = network->CreateWebSocket(1);
@@ -109,7 +135,11 @@ bool WebsocketProtocol::OpenAudioChannel() {
     websocket_->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
     websocket_->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
 
-    websocket_->OnData([this](const char* data, size_t len, bool binary) {
+    websocket_->OnData([this, generation](const char* data, size_t len, bool binary) {
+        if (generation != channel_generation_) {
+            return;
+        }
+        last_incoming_time_ = std::chrono::steady_clock::now();
         if (binary) {
             if (on_incoming_audio_ != nullptr) {
                 if (version_ == 2) {
@@ -151,7 +181,11 @@ bool WebsocketProtocol::OpenAudioChannel() {
             auto type = cJSON_GetObjectItem(root, "type");
             if (cJSON_IsString(type)) {
                 if (strcmp(type->valuestring, "hello") == 0) {
-                    ParseServerHello(root);
+                    std::lock_guard<std::mutex> lock(handshake_mutex_);
+                    if (generation == channel_generation_ &&
+                        !(xEventGroupGetBits(event_group_handle_) & (kServerHello | kDisconnected))) {
+                        ParseServerHello(root);
+                    }
                 } else {
                     if (on_incoming_json_ != nullptr) {
                         on_incoming_json_(root);
@@ -162,12 +196,20 @@ bool WebsocketProtocol::OpenAudioChannel() {
             }
             cJSON_Delete(root);
         }
-        last_incoming_time_ = std::chrono::steady_clock::now();
     });
 
-    websocket_->OnDisconnected([this]() {
+    websocket_->OnDisconnected([this, generation]() {
+        bool was_open;
+        {
+            std::lock_guard<std::mutex> lock(handshake_mutex_);
+            if (generation != channel_generation_) {
+                return;
+            }
+            was_open = channel_open_.exchange(false);
+            xEventGroupSetBits(event_group_handle_, kDisconnected);
+        }
         ESP_LOGI(TAG, "Websocket disconnected");
-        if (on_audio_channel_closed_ != nullptr) {
+        if (was_open && on_audio_channel_closed_ != nullptr) {
             on_audio_channel_closed_();
         }
     });
@@ -175,6 +217,7 @@ bool WebsocketProtocol::OpenAudioChannel() {
     ESP_LOGI(TAG, "Connecting to websocket server: %s with version: %d", url.c_str(), version_);
     if (!websocket_->Connect(url.c_str())) {
         ESP_LOGE(TAG, "Failed to connect to websocket server, code=%d", websocket_->GetLastError());
+        ResetAudioChannel();
         SetError(Lang::Strings::SERVER_NOT_CONNECTED);
         return false;
     }
@@ -182,14 +225,29 @@ bool WebsocketProtocol::OpenAudioChannel() {
     // Send hello message to describe the client
     auto message = GetHelloMessage();
     if (!SendText(message)) {
+        ResetAudioChannel();
+        if (!error_occurred_) {
+            SetError(Lang::Strings::SERVER_NOT_CONNECTED);
+        }
         return false;
     }
 
     // Wait for server hello
-    EventBits_t bits = xEventGroupWaitBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT, pdTRUE, pdFALSE, pdMS_TO_TICKS(10000));
-    if (!(bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT)) {
+    EventBits_t bits = xEventGroupWaitBits(event_group_handle_, kServerHello | kDisconnected, pdFALSE, pdFALSE, pdMS_TO_TICKS(10000));
+    if (!(bits & kServerHello)) {
         ESP_LOGE(TAG, "Failed to receive server hello");
-        SetError(Lang::Strings::SERVER_TIMEOUT);
+        ResetAudioChannel();
+        SetError(bits & kDisconnected ? Lang::Strings::SERVER_NOT_CONNECTED : Lang::Strings::SERVER_TIMEOUT);
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(handshake_mutex_);
+        channel_open_ = !(xEventGroupGetBits(event_group_handle_) & kDisconnected);
+    }
+    if (!channel_open_) {
+        ResetAudioChannel();
+        SetError(Lang::Strings::SERVER_NOT_CONNECTED);
         return false;
     }
 
@@ -227,8 +285,8 @@ std::string WebsocketProtocol::GetHelloMessage() {
 
 void WebsocketProtocol::ParseServerHello(const cJSON* root) {
     auto transport = cJSON_GetObjectItem(root, "transport");
-    if (transport == nullptr || strcmp(transport->valuestring, "websocket") != 0) {
-        ESP_LOGE(TAG, "Unsupported transport: %s", transport->valuestring);
+    if (!cJSON_IsString(transport) || strcmp(transport->valuestring, "websocket") != 0) {
+        ESP_LOGE(TAG, "Server hello has missing or unsupported WebSocket transport");
         return;
     }
 
@@ -250,5 +308,5 @@ void WebsocketProtocol::ParseServerHello(const cJSON* root) {
         }
     }
 
-    xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+    xEventGroupSetBits(event_group_handle_, kServerHello);
 }

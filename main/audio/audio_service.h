@@ -2,6 +2,7 @@
 #define AUDIO_SERVICE_H
 
 #include <memory>
+#include <atomic>
 #include <deque>
 #include <condition_variable>
 #include <chrono>
@@ -51,6 +52,9 @@
 #define AS_EVENT_WAKE_WORD_RUNNING          (1 << 1)
 #define AS_EVENT_AUDIO_PROCESSOR_RUNNING    (1 << 2)
 #define AS_EVENT_PLAYBACK_NOT_EMPTY         (1 << 3)
+#define AS_EVENT_LISTEN_CUE_PLAYING          (1 << 4)
+#define AS_EVENT_CAPTURE_READY               (1 << 5)
+#define AS_EVENT_AUDIO_DRAINING               (1 << 6)
 
 #define AS_OPUS_GET_FRAME_DRU_ENUM(duration_ms)                   \
     ((duration_ms) == 5 ? ESP_OPUS_ENC_FRAME_DURATION_5_MS :      \
@@ -92,7 +96,8 @@ enum AudioTaskType {
 struct AudioTask {
     AudioTaskType type;
     std::vector<int16_t> pcm;
-    uint32_t timestamp;
+    uint32_t timestamp = 0;
+    uint32_t capture_generation = 0;
 };
 
 struct DebugStatistics {
@@ -122,6 +127,9 @@ public:
 
     void EnableWakeWordDetection(bool enable);
     void EnableVoiceProcessing(bool enable);
+    void StopVoiceProcessingAndWaitForEncode();
+    bool PrepareListeningCue();
+    bool PlayListeningCue(const std::string_view& sound);
     void EnableAudioTesting(bool enable);
     void EnableDeviceAec(bool enable);
 
@@ -171,6 +179,13 @@ private:
     std::deque<std::unique_ptr<AudioStreamPacket>> audio_testing_queue_;
     std::deque<std::unique_ptr<AudioTask>> audio_encode_queue_;
     std::deque<std::unique_ptr<AudioTask>> audio_playback_queue_;
+    bool playback_decode_in_progress_ = false;
+    bool playback_write_in_progress_ = false;
+    bool checking_listening_cue_ = false;
+    bool cue_output_written_ = false;
+    bool cue_playback_failed_ = false;
+    bool encode_in_progress_ = false;
+    uint32_t capture_generation_ = 0;
     // For server AEC
     std::deque<uint32_t> timestamp_queue_;
 
@@ -178,7 +193,7 @@ private:
     bool audio_processor_initialized_ = false;
     bool voice_detected_ = false;
     bool service_stopped_ = true;
-    bool audio_input_need_warmup_ = false;
+    std::atomic<bool> audio_input_need_warmup_ = false;
 
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;
@@ -190,6 +205,7 @@ private:
     void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
     void SetDecodeSampleRate(int sample_rate, int frame_duration);
     void CheckAndUpdateAudioPowerState();
+    bool PlaybackQueueEmpty() const;
 };
 
 #endif

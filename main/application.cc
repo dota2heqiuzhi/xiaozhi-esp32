@@ -9,6 +9,7 @@
 #include "mcp_server.h"
 #include "assets.h"
 #include "settings.h"
+#include "voice_interaction.h"
 
 #include <cstring>
 #include <esp_log.h>
@@ -229,11 +230,7 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
-            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
-                    break;
-                }
-            }
+            SendPendingAudio();
         }
 
         if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
@@ -533,8 +530,14 @@ void Application::InitializeProtocol() {
     });
     
     protocol_->OnAudioChannelClosed([this, &board]() {
-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-        Schedule([this]() {
+        Schedule([this, &board]() {
+            const bool channel_open = protocol_ && protocol_->IsAudioChannelOpened();
+            const bool connecting = GetDeviceState() == kDeviceStateConnecting;
+            if (!voice_interaction::ReturnToIdleAfterChannelClose(channel_open, connecting)) {
+                return;
+            }
+            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+            waiting_for_stopped_turn_reply_ = false;
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
@@ -546,19 +549,28 @@ void Application::InitializeProtocol() {
         auto type = cJSON_GetObjectItem(root, "type");
         if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
+            const auto turn = button_turn_generation_.load();
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this]() {
+                Schedule([this, turn]() {
+                    if (turn != button_turn_generation_) {
+                        return;
+                    }
+                    waiting_for_stopped_turn_reply_ = false;
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() {
+                Schedule([this, turn]() {
+                    if (turn != button_turn_generation_) {
+                        return;
+                    }
                     if (GetDeviceState() == kDeviceStateSpeaking) {
-                        if (single_turn_mode_ || listening_mode_ == kListeningModeManualStop) {
+                        if (voice_interaction::ResumeAfterReply(
+                                single_turn_mode_, listening_mode_ == kListeningModeManualStop)) {
+                            SetDeviceState(kDeviceStateListening);
+                        } else {
                             single_turn_mode_ = false;
                             SetDeviceState(kDeviceStateIdle);
-                        } else {
-                            SetDeviceState(kDeviceStateListening);
                         }
                     }
                 });
@@ -566,8 +578,10 @@ void Application::InitializeProtocol() {
                 auto text = cJSON_GetObjectItem(root, "text");
                 if (cJSON_IsString(text)) {
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([display, message = std::string(text->valuestring)]() {
-                        display->SetChatMessage("assistant", message.c_str());
+                    Schedule([this, display, turn, message = std::string(text->valuestring)]() {
+                        if (turn == button_turn_generation_) {
+                            display->SetChatMessage("assistant", message.c_str());
+                        }
                     });
                 }
             }
@@ -814,6 +828,14 @@ void Application::HandleStartSingleTurnEvent() {
     auto mode = GetDefaultListeningMode();
 
     if (state == kDeviceStateIdle) {
+        if (voice_interaction::kButtonOnly) {
+            if (waiting_for_stopped_turn_reply_) {
+                // A new press while waiting supersedes the stopped turn on the old socket.
+                waiting_for_stopped_turn_reply_ = false;
+                protocol_->CloseAudioChannel();
+            }
+            ++button_turn_generation_;
+        }
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             Schedule([this, mode]() {
@@ -834,6 +856,8 @@ void Application::ContinueOpenAudioChannelForSingleTurn(ListeningMode mode) {
 
     if (!protocol_->IsAudioChannelOpened()) {
         if (!protocol_->OpenAudioChannel()) {
+            Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+            single_turn_mode_ = false;
             SetDeviceState(kDeviceStateIdle);
             return;
         }
@@ -843,11 +867,21 @@ void Application::ContinueOpenAudioChannelForSingleTurn(ListeningMode mode) {
 }
 
 void Application::StartSingleTurnListening(ListeningMode mode) {
-    // Critical ordering for children single-turn mode:
-    // play local welcome/cue sounds first, wait until playback is drained,
-    // then send listen.start and enable microphone processing. Otherwise the
-    // local sounds can be captured by ASR as the first user utterance.
 #ifdef CONFIG_BOARD_TYPE_BOILON_V2
+    auto cancel_listening_cue = [this](const char* event) {
+        ReportClientEvent("audio", event, "{}");
+        audio_service_.EnableVoiceProcessing(false);
+        audio_service_.ResetDecoder();
+        audio_service_.EnableWakeWordDetection(true);
+        single_turn_mode_ = false;
+        SetDeviceState(kDeviceStateIdle);
+    };
+    if (!audio_service_.PrepareListeningCue()) {
+        ESP_LOGW(TAG, "Microphone did not become ready for the listening cue");
+        cancel_listening_cue("capture_prepare_timeout");
+        return;
+    }
+    ReportClientEvent("audio", "capture_prepared", "{}");
     if (first_single_turn_welcome_) {
         static const std::string_view welcome_sounds[] = {
             Lang::Sounds::OGG_BOILON_WELCOME_0,
@@ -861,14 +895,28 @@ void Application::StartSingleTurnListening(ListeningMode mode) {
         audio_service_.WaitForPlaybackQueueEmpty();
         vTaskDelay(pdMS_TO_TICKS(100));
     }
-    audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+    // Establish the server turn before any captured speech is released.
+    if (!protocol_->SendStartListening(mode)) {
+        cancel_listening_cue("listen_start_failed");
+        return;
+    }
+    if (!audio_service_.PlayListeningCue(Lang::Sounds::OGG_POPUP)) {
+        protocol_->SendStopListening();
+        cancel_listening_cue("cue_output_failed");
+        return;
+    }
+    if (!protocol_->IsAudioChannelOpened()) {
+        cancel_listening_cue("listen_channel_closed");
+        return;
+    }
+    ReportClientEvent("audio", "capture_open", "{}");
 #else
     const auto& sound = first_single_turn_welcome_ ? Lang::Sounds::OGG_WELCOME : Lang::Sounds::OGG_POPUP;
     first_single_turn_welcome_ = false;
     audio_service_.PlaySound(sound);
-#endif
     audio_service_.WaitForPlaybackQueueEmpty();
     vTaskDelay(pdMS_TO_TICKS(150));
+#endif
     SetListeningMode(mode);
 }
 
@@ -894,7 +942,6 @@ void Application::HandleAbortToIdleEvent() {
 }
 
 void Application::HandleStopListeningEvent() {
-    single_turn_mode_ = false;
     auto state = GetDeviceState();
     
     if (state == kDeviceStateAudioTesting) {
@@ -902,6 +949,12 @@ void Application::HandleStopListeningEvent() {
         SetDeviceState(kDeviceStateWifiConfiguring);
         return;
     } else if (state == kDeviceStateListening) {
+        if (voice_interaction::kButtonOnly) {
+            SendPendingAudio();
+            waiting_for_stopped_turn_reply_ = true;
+            audio_service_.StopVoiceProcessingAndWaitForEncode();
+            SendPendingAudio();
+        }
         if (protocol_) {
             protocol_->SendStopListening();
         }
@@ -909,7 +962,19 @@ void Application::HandleStopListeningEvent() {
     }
 }
 
+void Application::SendPendingAudio() {
+    const bool send = voice_interaction::SendCapturedAudio(GetDeviceState() == kDeviceStateListening);
+    while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+        if (send && protocol_ && !protocol_->SendAudio(std::move(packet))) {
+            break;
+        }
+    }
+}
+
 void Application::HandleWakeWordDetectedEvent() {
+    if (voice_interaction::kButtonOnly) {
+        return;
+    }
     single_turn_mode_ = false;
     if (!protocol_) {
         return;
@@ -1049,7 +1114,7 @@ void Application::HandleStateChangedEvent() {
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
 
-            if (listening_mode_ != kListeningModeRealtime) {
+            if (voice_interaction::kButtonOnly || listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
                 // Only AFE wake word can be detected in speaking mode
                 audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
@@ -1180,7 +1245,7 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 }
 
 void Application::WakeWordInvoke(const std::string& wake_word) {
-    if (!protocol_) {
+    if (voice_interaction::kButtonOnly || !protocol_) {
         return;
     }
 

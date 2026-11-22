@@ -2,9 +2,11 @@
 #define PROTOCOL_H
 
 #include <cJSON.h>
+#include <cstdint>
 #include <string>
 #include <functional>
 #include <chrono>
+#include <memory>
 #include <vector>
 
 struct AudioStreamPacket {
@@ -69,7 +71,7 @@ public:
     virtual bool IsAudioChannelOpened() const = 0;
     virtual bool SendAudio(std::unique_ptr<AudioStreamPacket> packet) = 0;
     virtual void SendWakeWordDetected(const std::string& wake_word);
-    virtual void SendStartListening(ListeningMode mode);
+    virtual bool SendStartListening(ListeningMode mode);
     virtual void SendStopListening();
     virtual void SendAbortSpeaking(AbortReason reason);
     virtual void SendMcpMessage(const std::string& message);
