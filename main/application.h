@@ -142,6 +142,15 @@ public:
     void ReportClientEvent(const char* category,
                            const char* name,
                            const std::string& data_json = "{}");
+
+    // Board-provided JSON sent once as client_event system/boot when the first
+    // audio channel opens (how the previous run ended).
+    void SetBootReport(std::string json) { boot_report_json_ = std::move(json); }
+
+    // esp_timer time of the latest main-loop iteration; 0 before the loop runs.
+    // The loop wakes at least every second (clock tick), so a stale value means
+    // the main task is stuck.
+    int64_t LastMainLoopUs() const { return last_main_loop_us_.load(); }
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
@@ -183,6 +192,23 @@ private:
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
+    std::atomic<int64_t> last_main_loop_us_{0};
+    std::string boot_report_json_;
+
+    // Client events are queued and sent by their own task, so a stalled
+    // WebSocket send never blocks the caller (button callbacks run on the
+    // shared esp_timer task). Bounded; overflow is dropped.
+    struct PendingClientEvent {
+        std::string category;
+        std::string name;
+        std::string data_json;
+        uint64_t ts_ms;
+    };
+    static constexpr size_t kMaxPendingClientEvents = 16;
+    std::mutex client_event_mutex_;
+    std::deque<PendingClientEvent> client_events_;
+    TaskHandle_t client_event_task_ = nullptr;
+    void ClientEventTask();
 
 
     // Event handlers

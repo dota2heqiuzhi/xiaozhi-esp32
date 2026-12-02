@@ -67,6 +67,9 @@ public:
         ESP_ERROR_CHECK(rtc_gpio_set_direction(PWR_EN_GPIO, RTC_GPIO_MODE_OUTPUT_ONLY));
         ESP_ERROR_CHECK(rtc_gpio_hold_dis(PWR_EN_GPIO));
         ESP_ERROR_CHECK(rtc_gpio_set_level(PWR_EN_GPIO, 1));
+        // 保持锁存电平跨越软件、panic 和看门狗复位，避免自动重启变成断电。
+        // PowerOff() 先 hold_dis 再拉低，关机路径不受影响。
+        ESP_ERROR_CHECK(rtc_gpio_hold_en(PWR_EN_GPIO));
         ESP_LOGI("PowerCtrl", "GPIO%d driven HIGH (hardware power latch)", PWR_EN_GPIO);
     }
 

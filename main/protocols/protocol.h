@@ -95,7 +95,8 @@ public:
      */
     virtual void SendClientEvent(const std::string& category,
                                  const std::string& name,
-                                 const std::string& data_json);
+                                 const std::string& data_json,
+                                 uint64_t ts_ms = 0);
 
 protected:
     std::function<void(const cJSON* root)> on_incoming_json_;

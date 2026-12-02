@@ -81,10 +81,14 @@ void Protocol::SendMcpMessage(const std::string& payload) {
 
 void Protocol::SendClientEvent(const std::string& category,
                                const std::string& name,
-                               const std::string& data_json) {
-    // 设备开机后的相对毫秒数；服务端可以用 connection 入站日志时间 + 此 ts 反推
-    // 设备本地"按键时刻 vs ASR完成时刻"的精确间隔。
-    uint64_t ts_ms = esp_timer_get_time() / 1000ULL;
+                               const std::string& data_json,
+                               uint64_t ts_ms) {
+    // 设备开机后的相对毫秒数，取事件发生时刻（排队发送时由调用方传入）。
+    // 服务端可以用 connection 入站日志时间 + 此 ts 反推设备本地间隔；
+    // 入站时间明显晚于 ts 差值说明设备侧发送受阻。
+    if (ts_ms == 0) {
+        ts_ms = esp_timer_get_time() / 1000ULL;
+    }
 
     std::string message;
     message.reserve(160 + category.size() + name.size() + data_json.size());

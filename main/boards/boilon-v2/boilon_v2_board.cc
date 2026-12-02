@@ -29,6 +29,7 @@
 #include "boot_emoji.h"  // 开机表情 PNG 数据
 #include "power_controller.h"
 #include "gpio_manager.h"
+#include "rescue_monitor.h"
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
 #include <esp_adc/adc_oneshot.h>
@@ -383,6 +384,10 @@ public:
         InitializeI2c();
         InitializeButtons();         // GPIO Button (power) + GPIO Buttons (boot/volume)
         InitializePowerManager();    // 内部触发 PowerController::Instance() → LatchPowerOn(GPIO15)
+        // 电源锁存后立即启动救援监视：长按电源键 10 秒或主循环卡住 60 秒自动重启，
+        // 不依赖按键库、esp_timer 和网络。见 rescue_monitor.h。
+        rescue::Start();
+        Application::GetInstance().SetBootReport(rescue::BootReport());
         InitializePowerSaveTimer();
         InitializeDisplay();
         GetBacklight()->RestoreBrightness();

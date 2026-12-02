@@ -95,6 +95,10 @@ void Application::Initialize() {
     // Start the clock timer to update the status bar
     esp_timer_start_periodic(clock_timer_handle_, 1000000);
 
+    xTaskCreate([](void* arg) {
+        static_cast<Application*>(arg)->ClientEventTask();
+    }, "client_event", 4096, this, 1, &client_event_task_);
+
     // Add MCP common tools (only once during initialization)
     auto& mcp_server = McpServer::GetInstance();
     mcp_server.AddCommonTools();
@@ -187,6 +191,7 @@ void Application::Run() {
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
+        last_main_loop_us_.store(esp_timer_get_time());
 
         if (bits & MAIN_EVENT_ERROR) {
             SetDeviceState(kDeviceStateIdle);
@@ -523,6 +528,10 @@ void Application::InitializeProtocol() {
     
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+        if (!boot_report_json_.empty()) {
+            ReportClientEvent("system", "boot", boot_report_json_);
+            boot_report_json_.clear();
+        }
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG, "Server sample rate %d does not match device output sample rate %d, resampling may cause distortion",
                 protocol_->server_sample_rate(), codec->output_sample_rate());
@@ -1156,18 +1165,45 @@ void Application::AbortSpeaking(AbortReason reason) {
 void Application::ReportClientEvent(const char* category,
                                     const char* name,
                                     const std::string& data_json) {
-    // fire-and-forget；只做最基本 null check。
-    // 通道是否真的连接由下层 SendText 自己 graceful 处理（未连接时返回 false 即静默丢弃）。
-    // ⚠️ 不要在这里检查 IsAudioChannelOpened()：按键事件经常发生在 channel 即将
-    //    打开的瞬间（设备从 Idle 单击 → 触发 OpenAudioChannel → 然后才 listen.start），
-    //    如果用 IsAudioChannelOpened() 做前置条件，会把"按键触发瞬间"这个最有
-    //    诊断价值的事件丢掉——这正是我们要观察的现场。
-    if (protocol_ == nullptr) {
-        return;
+    // Never blocks: queue the event and let ClientEventTask send it. Callers
+    // include button callbacks on the esp_timer task; on 2026-11-29 a stalled
+    // send here froze every button, including long-press shutdown.
+    // Do not gate on IsAudioChannelOpened(): the press that opens a channel is
+    // the most useful event; the sender drops it if nothing is connected.
+    PendingClientEvent event{category ? category : "", name ? name : "",
+                             data_json.empty() ? "{}" : data_json,
+                             static_cast<uint64_t>(esp_timer_get_time() / 1000)};
+    {
+        std::lock_guard<std::mutex> lock(client_event_mutex_);
+        if (client_events_.size() >= kMaxPendingClientEvents) {
+            return;
+        }
+        client_events_.push_back(std::move(event));
     }
-    protocol_->SendClientEvent(category ? category : "",
-                               name ? name : "",
-                               data_json.empty() ? "{}" : data_json);
+    if (client_event_task_ != nullptr) {
+        xTaskNotifyGive(client_event_task_);
+    }
+}
+
+void Application::ClientEventTask() {
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        while (true) {
+            PendingClientEvent event;
+            {
+                std::lock_guard<std::mutex> lock(client_event_mutex_);
+                if (client_events_.empty()) {
+                    break;
+                }
+                event = std::move(client_events_.front());
+                client_events_.pop_front();
+            }
+            auto* protocol = protocol_.get();
+            if (protocol != nullptr) {
+                protocol->SendClientEvent(event.category, event.name, event.data_json, event.ts_ms);
+            }
+        }
+    }
 }
 
 void Application::SetListeningMode(ListeningMode mode) {
