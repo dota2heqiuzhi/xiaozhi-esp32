@@ -210,6 +210,15 @@ private:
     TaskHandle_t client_event_task_ = nullptr;
     void ClientEventTask();
 
+    // Remote-friendly updates: while the speaker sits idle it asks the OTA
+    // server for a newer version every kUpdatePollMinutes and installs it, so
+    // a release reaches the device without a power cycle or a button press.
+    static constexpr int kUpdatePollMinutes = 15;
+    static constexpr int kUpdateIdleMinutes = 5;
+    static constexpr int kUpdateMinBattery = 20;
+    std::atomic<int64_t> last_state_change_us_{0};
+    void UpdatePollTask();
+
 
     // Event handlers
     void HandleStateChangedEvent();

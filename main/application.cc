@@ -99,6 +99,10 @@ void Application::Initialize() {
         static_cast<Application*>(arg)->ClientEventTask();
     }, "client_event", 4096, this, 1, &client_event_task_);
 
+    xTaskCreate([](void* arg) {
+        static_cast<Application*>(arg)->UpdatePollTask();
+    }, "update_poll", 8192, this, 1, nullptr);
+
     // Add MCP common tools (only once during initialization)
     auto& mcp_server = McpServer::GetInstance();
     mcp_server.AddCommonTools();
@@ -1063,6 +1067,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
     clock_ticks_ = 0;
+    last_state_change_us_.store(esp_timer_get_time());
 
     // 可观测性：上报每一次 state 切换，便于服务端日志重建状态机时序
     {
@@ -1182,6 +1187,44 @@ void Application::ReportClientEvent(const char* category,
     }
     if (client_event_task_ != nullptr) {
         xTaskNotifyGive(client_event_task_);
+    }
+}
+
+void Application::UpdatePollTask() {
+    const int64_t idle_needed_us = int64_t(kUpdateIdleMinutes) * 60 * 1000 * 1000;
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(kUpdatePollMinutes * 60 * 1000));
+
+        // Only when nobody is using it: Idle for a while, not mid-activation or upgrade.
+        if (GetDeviceState() != kDeviceStateIdle) {
+            continue;
+        }
+        if (esp_timer_get_time() - last_state_change_us_.load() < idle_needed_us) {
+            continue;
+        }
+        int level = 100;
+        bool charging = false, discharging = false;
+        if (Board::GetInstance().GetBatteryLevel(level, charging, discharging) && !charging && level < kUpdateMinBattery) {
+            ESP_LOGI(TAG, "Update poll skipped: battery %d%%", level);
+            continue;
+        }
+
+        Ota ota;
+        if (ota.CheckVersion() != ESP_OK) {
+            ESP_LOGW(TAG, "Update poll: version check failed");
+            continue;
+        }
+        if (!ota.HasNewVersion()) {
+            continue;
+        }
+        // Re-check: the child may have pressed the button during the request.
+        if (GetDeviceState() != kDeviceStateIdle) {
+            continue;
+        }
+        ESP_LOGI(TAG, "Update poll: installing %s", ota.GetFirmwareVersion().c_str());
+        ReportClientEvent("system", "auto_update", "{\"version\":\"" + ota.GetFirmwareVersion() + "\"}");
+        UpgradeFirmware(ota.GetFirmwareUrl(), ota.GetFirmwareVersion());
+        // On success the device reboots inside UpgradeFirmware; on failure keep polling.
     }
 }
 
